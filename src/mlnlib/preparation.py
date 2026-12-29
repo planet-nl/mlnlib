@@ -357,20 +357,11 @@ class RawCSVtoMLN:
         i = i[in_nodelist]
         j = j[in_nodelist]
 
-        # if creating / enforcing undirected graph
+        A = csr_matrix((np.ones(len(i), dtype=np.uint64), (i, j)), shape=(self.N, self.N))
         if symmetrize:
-            sym_i = i+j
-            sym_j = j+i
-            i = sym_i
-            del sym_i
-            j = sym_j
-            del sym_j
-        
-        A = csr_matrix((np.ones(len(i)),(i,j)), shape=(self.N,self.N), dtype = np.uint64)
-        if symmetrize:
-            A = csr_matrix(A>0, dtype=np.uint64)
-        #  we multiply to 1/0 matrix by that number so that it corresponds to a certain edgetype
-        A *= int(binary)
+            A = A.maximum(A.T)
+        # CSR sums duplicate coordinates. Each pair belongs to this layer only once.
+        A.data.fill(binary)
 
         return A
     
@@ -427,6 +418,9 @@ class RawCSVtoMLN:
         # START HEAVY PART
         chunksize = int(2e8)
 
+        # A layer's first block cannot repeat any of its memberships.
+        seen_bits = int(np.bitwise_or.reduce(self.A.data))
+
         # read all edge files
         for ef in self.edge_conf["files"]:
             print(f"Reading edge file {ef}...")
@@ -461,23 +455,23 @@ class RawCSVtoMLN:
                             layer = self.layer_mapping[l]
                         # layer name
                         name = self.layers.set_index("layer").loc[layer]["label_long"]
-                        binary = self.layers.set_index("layer").loc[layer]["binary"]
+                        binary = int(self.layers.set_index("layer").loc[layer]["binary"])
                         selection = chunk["layer"]==l
                         num_edges = (selection).sum()
                         # contains values of binary_layer / 0
                         if num_edges>0:
                             A = self.adjacency_matrix(chunk[selection], binary, symmetrize=layer in self.layer_conf["symmetrize"])
                             print(f"\tAdding {A.nnz} edges to layer {layer}.")
+                            # Add only new bits. Re-adding a bit from a previous chunk
+                            # or file would carry it into a different layer.
+                            if seen_bits & binary and A.nnz:
+                                existing = np.asarray(self.A[A.nonzero()]).ravel()
+                                A.data &= ~existing
+                                del existing
                             self.A += A
+                            seen_bits |= binary
                             print("\tNumber of nonzero edges in full adjacency matrix:",self.A.nnz)
-                            #temp = dict(zip(zip(*A.nonzero()),A.data))
-                            #print("temp",temp)
-                            #self.A_dict = {
-                            #    key: self.A_dict.get(key,0) | temp.get(key,0) for key in set(self.A_dict.keys()) | temp.keys()
-                            #}
-                            #print("A_dict",self.A_dict)
-                            # cleaning memory of large unnecessary objects
-                            del A#,temp
+                            del A
             toc = time()
             print(f"\tFinished with chunk in {round(toc-tic,1)}s.")
             tic = toc
